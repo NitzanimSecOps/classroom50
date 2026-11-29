@@ -24,7 +24,7 @@ on:
       runner-mode:
         type: string
         required: false
-        default: github
+        default: fleet
     outputs:
       status:
         description: Commit-status state from the autograder (success | failure | error)
