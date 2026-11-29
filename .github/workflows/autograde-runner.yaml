@@ -156,11 +156,12 @@ jobs:
           # (workflow re-run of the same commit), reuse it instead of
           # racing on a fresh timestamp. `python3 -I` so nothing in the
           # student checkout (the cwd) can be imported.
-          EXISTING=$(gh api "repos/${GITHUB_REPOSITORY}/git/matching-refs/tags/submit" \
+          EXISTING=$(gh api "repos/${GITHUB_REPOSITORY}/git/matching-refs/tags/submit/" \
                        | python3 -I -c '
           import json, os, sys
           for r in json.load(sys.stdin):
-              if r["object"]["sha"] == os.environ["SHA"]:
+              if (r["ref"].startswith("refs/tags/submit/")
+                      and r["object"]["sha"] == os.environ["SHA"]):
                   print(r["ref"][len("refs/tags/"):])
                   break
           ')
