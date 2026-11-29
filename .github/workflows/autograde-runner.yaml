@@ -1,14 +1,30 @@
 name: Classroom50 Autograde Runner
 
 # Reusable workflow called by every student-repo autograde shim.
-# For per-assignment runtime config (Python version, apt packages,
-# container image), edit assignments.json — see the Autograders
-# wiki page. Edit this file only when you need to add a language
-# toolchain GitHub doesn't ship a setup-* action for, swap the
-# runner-side bootstrap, or change post-grade behavior.
+# For per-assignment runtime config (Python version, apt packages),
+# edit assignments.json — see the Autograders wiki page. Edit this
+# file only when you need to add a language toolchain GitHub doesn't
+# ship a setup-* action for, swap the runner-side bootstrap, change
+# post-grade behavior, or move grading between GitHub-hosted runners
+# and the Azure fleet (the runner-mode input below).
 
 on:
   workflow_call:
+    inputs:
+      # THE SWITCH. Which runner the grading job lands on, for every
+      # student repo that calls this workflow:
+      #   github             GitHub-hosted ubuntu-latest (billed minutes)
+      #   fleet              the Azure fleet (self-hosted, autograder)
+      #   fleet-instructors  the fleet for NitzanimSecOps/instructors-* repos
+      #                      only, GitHub-hosted for everything else
+      # Any other value (a typo, empty) means GitHub-hosted, so jobs are
+      # never stranded on a fleet that may be down. Changing the one
+      # `default:` line below is the whole migration, and the whole way
+      # back (then run tools/fleet_drain.py; see infra/fleet/README.md).
+      runner-mode:
+        type: string
+        required: false
+        default: github
     outputs:
       status:
         description: Commit-status state from the autograder (success | failure | error)
@@ -26,62 +42,46 @@ permissions:
   pull-requests: write
 
 # cancel-in-progress: false — every push gets its own release.
-# The set-latest job (further down) serializes the latest-pointer
-# flip so out-of-order completions can't make older submissions
-# look latest.
+# (No job-level concurrency on the grading job: a per-repo group there
+# would cancel a pending grading run when a newer one queues.)
 concurrency:
   group: classroom50-autograde-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
-  setup:
-    runs-on: ubuntu-latest
+  # One job on purpose: every job in a student's private repo bills at least
+  # a minute, and the old setup / grade / set-latest split cost about 2.8
+  # billed minutes for about 40 seconds of work.
+  grade:
+    # Resolved by GitHub when it schedules the job, from the `github` and
+    # `inputs` contexts only (no runner, no minutes, and `needs`, `steps`,
+    # `vars`, `secrets` are not allowed here). assignments.json
+    # `runtime.runs-on` does NOT influence it.
+    runs-on: ${{ (inputs.runner-mode == 'fleet' || (inputs.runner-mode == 'fleet-instructors' && startsWith(github.repository, format('{0}/instructors-', github.repository_owner)))) && fromJSON('["self-hosted","autograder"]') || fromJSON('["ubuntu-latest"]') }}
+    timeout-minutes: 15
     outputs:
-      # 'true' -> pushed commit is the acceptance commit; skip the tag/read
-      # steps and the grade job (no submission tag, no release).
-      is-acceptance:  ${{ steps.acceptance.outputs.is-acceptance }}
-      submission-tag: ${{ steps.read.outputs.submission-tag }}
-      runs-on:        ${{ steps.read.outputs.runs-on }}
-      container:      ${{ steps.read.outputs.container }}
-      python:         ${{ steps.read.outputs.python }}
-      node:           ${{ steps.read.outputs.node }}
-      java:           ${{ steps.read.outputs.java }}
-      go:             ${{ steps.read.outputs.go }}
-      rust:           ${{ steps.read.outputs.rust }}
-      apt:            ${{ steps.read.outputs.apt }}
-      base-url:       ${{ steps.read.outputs.base-url }}
-      classroom:      ${{ steps.read.outputs.classroom }}
-      assignment:     ${{ steps.read.outputs.assignment }}
-      secret:         ${{ steps.read.outputs.secret }}
-      feedback-pr:    ${{ steps.read.outputs.feedback-pr }}
-      mode:           ${{ steps.read.outputs.mode }}
-      allowed-files:  ${{ steps.read.outputs.allowed-files }}
-      release-assets: ${{ steps.read.outputs.release-assets }}
-      # 'true' -> no autograder configured (no declarative tests, no
-      # per-assignment bundle, no classroom-default autograder.py), so grade +
-      # set-latest skip. Fails OPEN: any probe error emits 'false' and grades.
-      no-autograder:  ${{ steps.read.outputs.no-autograder }}
+      status:  ${{ steps.autograde.outputs.status }}
+      summary: ${{ steps.autograde.outputs.summary }}
     steps:
       - name: Check out repository
         uses: actions/checkout@v7
         with:
+          ref: ${{ github.sha }}
           # Full history -- the acceptance check walks back to the commit
-          # that added .classroom50.yaml; a shallow clone hides it.
+          # that added .classroom50.yaml, and runner.py needs the student's
+          # baseline commit for the full-diff review link.
           fetch-depth: 0
-      - name: Set up Python
-        uses: actions/setup-python@v7
-        with:
-          python-version: "3.14"
-      - name: Install PyYAML
-        run: python3 -m pip install --quiet --user pyyaml
-        working-directory: ${{ runner.temp }}
+          # The submission is student-controlled: no credential may stay in
+          # its .git/config. Steps that need the API pass the token to `gh`
+          # through their own env.
+          persist-credentials: false
 
       # === Skip the acceptance commit ===
       # The accept commit (adds .classroom50.yaml + the shim, student-
       # authored, so it fires this workflow) has nothing to grade. Detect
       # it via the Pages-fetched runner.py and skip the tag/read steps and
-      # grade job. Branch trigger only (a tag push is always a submission).
-      # Fails open (grades) on a fetch failure.
+      # everything after. Branch trigger only (a tag push is always a
+      # submission). Fails open (grades) on a fetch failure.
       - name: Detect acceptance commit
         id: acceptance
         if: github.ref_type == 'branch'
@@ -96,7 +96,7 @@ jobs:
                "${BASE_URL}/runner.py" -o "$RUNNER_SCRIPT"; then
             # Fail open on a fetched-but-unrunnable runner.py too (invalid
             # 200 body, syntax error, missing python3): a non-zero detect
-            # exit must grade, not fail the setup job and drop a real
+            # exit must grade, not fail the job and drop a real
             # submission. detect_acceptance_mode already exits 0 for every
             # in-process outcome; this guards the can't-execute case.
             python3 "$RUNNER_SCRIPT" --detect-acceptance || {
@@ -110,7 +110,7 @@ jobs:
 
       # === Acceptance-skip commit status ===
       # A graded run posts a classroom50/autograde commit status (the
-      # grade job's `always()` step); an acceptance skip otherwise posts
+      # `Post commit status` step); an acceptance skip otherwise posts
       # nothing, so a client polling the commit-status API can't tell
       # "skipped because acceptance" from "hasn't run yet". Post an
       # explicit success status here to keep that polling channel at
@@ -131,7 +131,8 @@ jobs:
 
       # === Tag the submission ===
       # Branch trigger: create submit/<UTC-timestamp>-<short-sha> at
-      # the pushed SHA. Tag trigger: reuse the pushed tag. Tags pushed
+      # the pushed SHA. Tag trigger: reuse the pushed tag. Done through
+      # the API (the checkout holds no git credential), and tags created
       # with github.token don't fire workflows (anti-recursion).
       - name: Tag submission
         id: tag
@@ -153,12 +154,17 @@ jobs:
           fi
           # Idempotency: if a submit/* tag already points at this SHA
           # (workflow re-run of the same commit), reuse it instead of
-          # racing on a fresh timestamp. `--refs` filters out the
-          # `refs/tags/X^{}` peeled-ref rows that annotated tags emit
-          # — without it, awk could capture e.g., `submit/foo^{}` and
-          # produce an invalid pseudo-tag.
-          EXISTING=$(git ls-remote --refs --tags origin \
-                       | awk -v sha="$SHA" '$1 == sha && $2 ~ /^refs\/tags\/submit\// { sub("refs/tags/", "", $2); print $2; exit }')
+          # racing on a fresh timestamp. `python3 -I` so nothing in the
+          # student checkout (the cwd) can be imported.
+          EXISTING=$(gh api "repos/${GITHUB_REPOSITORY}/git/matching-refs/tags/submit/" \
+                       | python3 -I -c '
+          import json, os, sys
+          for r in json.load(sys.stdin):
+              if (r["ref"].startswith("refs/tags/submit/")
+                      and r["object"]["sha"] == os.environ["SHA"]):
+                  print(r["ref"][len("refs/tags/"):])
+                  break
+          ')
           if [[ -n "$EXISTING" ]]; then
             echo "tag=$EXISTING" >> "$GITHUB_OUTPUT"
             exit 0
@@ -166,10 +172,8 @@ jobs:
           # Short-SHA suffix prevents collisions when two pushes land
           # in the same UTC second.
           TAG="submit/$(date -u +%Y-%m-%dT%H-%M-%SZ)-$(echo "$SHA" | cut -c1-7)"
-          git config user.name  "classroom50-bot"
-          git config user.email "bot@classroom50"
-          git tag "$TAG" "$SHA"
-          git push origin "refs/tags/$TAG"
+          gh api "repos/${GITHUB_REPOSITORY}/git/refs" \
+            -f ref="refs/tags/$TAG" -f sha="$SHA" >/dev/null
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
 
       # === Read metadata + validate runtime ===
@@ -179,17 +183,17 @@ jobs:
       # an attacker-hosted Pages site. Allow-lists mirror
       # cli/gh-teacher/runtime.go (runtime block) and
       # cli/gh-teacher/tests.go (declarative tests block).
+      # `shell: python3 {0}` runs the script from a temp dir, so nothing in
+      # the student checkout (the cwd) is importable. Needs no pyyaml.
       - name: Read assignment config
         id: read
         if: steps.acceptance.outputs.is-acceptance != 'true'
         env:
-          SUBMISSION_TAG: ${{ steps.tag.outputs.tag }}
           REPO_OWNER: ${{ github.repository_owner }}
         shell: python3 {0}
         run: |
           import json, os, re, sys, time
           import urllib.error, urllib.request
-          import yaml
 
           _SLUG = re.compile(r"^[a-z0-9][a-z0-9-]{1,38}$")
           _SECRET = re.compile(r"^[a-z0-9]{4,64}$")
@@ -210,26 +214,46 @@ jobs:
                       fail(f"output {key!r} would inject newline: {value!r}")
                   fh.write(f"{key}={value}\n")
 
+          # The fleet image's python3 has no pyyaml, so .classroom50.yaml is read with a
+          # small reader instead (the same one on every runner, so hosted and fleet agree).
+          # The file is flat `key: value` pairs written by `gh student accept`: the reader
+          # takes the top-level keys, plain / "..." / '...' values, `# comments` and CRLF,
+          # and ignores everything else. A value it can't read stays raw and fails the
+          # strict regexes below.
+          _KV = re.compile(r"^([A-Za-z_][A-Za-z0-9_-]*)[ \t]*:(?:[ \t]+(.*))?$")
+          _QUOTED = {'"': re.compile(r'^"([^"\\]*)"[ \t]*(?:#.*)?$'),
+                     "'": re.compile(r"^'([^']*)'[ \t]*(?:#.*)?$")}
+
+          def scalar(raw):
+              raw = (raw or "").strip()
+              if raw[:1] in _QUOTED:
+                  m = _QUOTED[raw[0]].match(raw)
+                  return m.group(1) if m else raw
+              return re.sub(r"[ \t]+#.*$", "", raw).strip()
+
           try:
-              with open(".classroom50.yaml") as fh:
-                  cfg = yaml.safe_load(fh) or {}
+              with open(".classroom50.yaml", encoding="utf-8") as fh:
+                  lines = fh.read().splitlines()
           except FileNotFoundError:
               fail(".classroom50.yaml not found — was this repo created by `gh student accept`?")
-          except yaml.YAMLError as exc:
-              fail(f".classroom50.yaml is malformed YAML: {exc}")
+          cfg = {}
+          for line in lines:
+              m = _KV.match(line.rstrip())
+              if m:
+                  cfg[m.group(1)] = scalar(m.group(2))
 
           def safe(value, label, pattern):
               if not isinstance(value, str) or not pattern.match(value):
                   fail(f".classroom50.yaml field {label!r} has invalid value {value!r} (must match {pattern.pattern!r}) — re-run `gh student accept`")
               return value
 
-          classroom  = safe((cfg.get("classroom") or "").strip(),  "classroom",  _SLUG)
-          assignment = safe((cfg.get("assignment") or "").strip(), "assignment", _SLUG)
+          classroom  = safe(cfg.get("classroom", ""),  "classroom",  _SLUG)
+          assignment = safe(cfg.get("assignment", ""), "assignment", _SLUG)
 
           # Optional capability-URL secret. Present -> resources at
           # <classroom>/<secret>/; absent -> plain path. Validated against the
           # same strict regex as the other fields since it composes into a URL.
-          secret = (cfg.get("secret") or "").strip()
+          secret = cfg.get("secret", "")
           if secret and not _SECRET.match(secret):
               fail(f".classroom50.yaml field 'secret' has invalid value {secret!r} (must match {_SECRET.pattern!r}) — re-run `gh student accept`")
 
@@ -289,7 +313,7 @@ jobs:
           # === Re-validate the declarative tests block ===
           # Mirrors cli/gh-teacher/tests.go (write-time validator) so a
           # hand-edited assignments.json fails here with a clear
-          # setup-time error instead of mid-grade. The specs never touch
+          # read-time error instead of mid-grade. The specs never touch
           # workflow YAML — they reach the grade job as Pages-bundle
           # data — and nothing from `tests` is emitted to job outputs.
           tests = entry.get("tests")
@@ -407,67 +431,17 @@ jobs:
               if not isinstance(lbl, str) or not _RUNS_ON_LABEL.match(lbl):
                   fail(f"runtime.runs-on[{i}] {lbl!r} must match {_RUNS_ON_LABEL.pattern}")
 
+          # One job, one runner (picked by the runner-mode input before this step runs):
+          # a container can't be chosen from config read inside the job, and grading a
+          # container assignment on the bare host would silently mis-grade it. Refuse it.
           if container is not None:
-              if not isinstance(container, dict):
-                  fail("runtime.container must be an object")
-              # Same allow-list discipline at the container level —
-              # closes the "smuggle --privileged via container.options"
-              # vector. Mirror Go's containerSpec exactly. Only `image`
-              # and `user` are accepted; private registries can't be
-              # used for autograding (no safe way to deliver a pull
-              # secret to a student repo), so images must be public.
-              _CONTAINER_KEYS = {"image", "user"}
-              c_extras = set(container) - _CONTAINER_KEYS
-              if c_extras:
-                  fail(f"runtime.container has unsupported keys: {sorted(c_extras)}")
-              image = container.get("image") or ""
-              if not image:
-                  fail("runtime.container.image must not be empty")
-              if not isinstance(image, str) or not _IMAGE.match(image):
-                  fail(f"runtime.container.image {image!r} must match {_IMAGE.pattern}")
-              if apt:
-                  fail("runtime.apt is not allowed when runtime.container is set")
-              # Containers run on Ubuntu only — reject a recognized
-              # macOS/Windows label; custom/self-hosted labels pass
-              # (the teacher owns OS matching). Mirrors Go's
-              # isNonUbuntuHostedLabel.
-              for lbl in runs_on_labels:
-                  if lbl.startswith("macos-") or lbl.startswith("windows-"):
-                      fail(f"runtime.runs-on {lbl!r} invalid with container: GitHub Actions runs containers on Ubuntu hosts only")
-              # Translate runtime.container.user to GitHub Actions'
-              # container.options: --user <value>. Actions doesn't
-              # accept container.user directly, but a non-root container
-              # (cs50/cli, most maintained images) hits EACCES when
-              # actions/checkout writes to /__w/_temp/. `user: root`
-              # (or `0`, or `0:0`) is the standard fix.
-              user = container.get("user")
-              if user is not None and (not isinstance(user, str) or not _USER.match(user)):
-                  fail(f"runtime.container.user {user!r} must match {_USER.pattern}")
-              # Build `emitted` from validated fields only — prevents
-              # any future schema-skew (e.g., a new GHA container key
-              # added by Actions) from flowing through unchecked.
-              emitted = {"image": image}
-              if user is not None:
-                  emitted["options"] = f"--user {user}"
-              if not runs_on_labels:
-                  runs_on_labels = [_DEFAULT_RUNS_ON]
-              container_json = json.dumps(emitted)
-          else:
-              if not runs_on_labels:
-                  runs_on_labels = [_DEFAULT_RUNS_ON]
-              container_json = "null"
-              # Default the host path to a recent Python so teachers
-              # don't need to set it explicitly for every assignment.
-              # Container path leaves python alone — the image owns
-              # the toolchain. (runner.py itself works on any 3.x
-              # via the legacy tar-extraction fallback.)
-              if not python:
-                  python = "3.14"
+              fail("runtime.container is not supported: the autograde job runs without a container, "
+                   "so this assignment would be graded on the bare host; remove runtime.container")
 
-          # Emit runs-on as a JSON array consumed by the grade job via
-          # fromJSON, so a single hosted label and a multi-label
-          # self-hosted target share one code path.
-          runs_on_json = json.dumps(runs_on_labels)
+          # runtime.runs-on is validated above but does not pick the runner: the
+          # runner-mode input does (see the top of this file).
+          if not python:
+              python = "3.14"
 
           for label, value in [("python", python), ("node", node), ("java", java), ("go", go), ("rust", rust)]:
               if value and (not isinstance(value, str) or not _LANG.match(value)):
@@ -483,8 +457,8 @@ jobs:
           # === Feedback PR opt-in ===
           # Mirror Go's bool `feedback_pr` field. Re-validated here (like
           # the tests/runtime blocks) so a hand-edited manifest fails at
-          # setup with a clear error. Emitted as "true"/"false" so the
-          # grade job's post-grade step knows whether to open the PR.
+          # the read step with a clear error. Emitted as "true"/"false" so the
+          # post-grade step knows whether to open the PR.
           feedback_pr = entry.get("feedback_pr", False)
           if not isinstance(feedback_pr, bool):
               fail(f"entry {assignment!r}: feedback_pr {feedback_pr!r} must be a boolean")
@@ -562,14 +536,8 @@ jobs:
               release_assets, separators=(",", ":"), ensure_ascii=False
           )
 
-          submission_tag = os.environ.get("SUBMISSION_TAG", "").strip()
-          if not submission_tag:
-              submission_tag = os.environ.get("GITHUB_REF_NAME", "")
-              if not submission_tag.startswith("submit/"):
-                  fail(f"submission tag {submission_tag!r} does not match submit/*")
-
           # === No-autograder detection ===
-          # Skip grade + set-latest when nothing is configured to grade,
+          # Skip the toolchain installs when nothing is configured to grade,
           # inverting resolve_entrypoint's fall-through: no declarative tests
           # AND no per-assignment bundle AND no classroom-default autograder.py.
           # runner.py's no_autograder() stays the fail-open backstop. FAIL OPEN
@@ -605,9 +573,6 @@ jobs:
               default_py = f"{base_url}/{seg}/autograder.py"
               no_autograder = probe_absent(bundle) and probe_absent(default_py)
 
-          emit("submission-tag", submission_tag)
-          emit("runs-on", runs_on_json)
-          emit("container", container_json)
           emit("python", python)
           emit("node", node)
           emit("java", java)
@@ -624,57 +589,6 @@ jobs:
           emit("release-assets", release_assets_json)
           emit("no-autograder", "true" if no_autograder else "false")
 
-  grade:
-    needs: setup
-    # Skip only the acceptance commit. The no-autograder case still runs so the
-    # submission is RECORDED: runner.py synthesizes a vacuous-pass (0/0 success)
-    # result and the Release step publishes it, keeping the submission visible on
-    # the teacher dashboard (which reads submit/* releases). Language-toolchain
-    # setup is separately gated off no-autograder below, so this cheap path spends
-    # no minutes installing toolchains it won't use.
-    if: needs.setup.outputs.is-acceptance != 'true'
-    runs-on:   ${{ fromJSON(needs.setup.outputs.runs-on) }}
-    container: ${{ fromJSON(needs.setup.outputs.container) }}
-    timeout-minutes: 15
-    # Pin bash explicitly. GitHub-hosted runners default run: steps
-    # to bash, but inside a container Actions falls back to `sh -e`
-    # — and our run: blocks use `set -euo pipefail` (bash-only).
-    defaults:
-      run:
-        shell: bash
-    outputs:
-      status:  ${{ steps.autograde.outputs.status }}
-      summary: ${{ steps.autograde.outputs.summary }}
-    env:
-      PAGES_BASE_URL: ${{ needs.setup.outputs.base-url }}
-      CLASSROOM:      ${{ needs.setup.outputs.classroom }}
-      ASSIGNMENT:     ${{ needs.setup.outputs.assignment }}
-      SUBMISSION_TAG: ${{ needs.setup.outputs.submission-tag }}
-      # Optional capability-URL secret from .classroom50.yaml (via setup).
-      # runner.py inserts it into the fetch URLs; empty = plain path.
-      SECRET:         ${{ needs.setup.outputs.secret }}
-      # Assignment mode (individual | group) from assignments.json, so
-      # runner.py validates a group autograder's multi-username result.json
-      # instead of rejecting it. Defaults to the stricter individual rule
-      # when absent.
-      MODE:           ${{ needs.setup.outputs.mode }}
-      # allowed_files patterns (JSON array) from assignments.json;
-      # runner.py removes disallowed files before grading. "[]" = allow all.
-      ALLOWED_FILES:  ${{ needs.setup.outputs.allowed-files }}
-      # release_assets paths (JSON array) from assignments.json; runner.py
-      # stages the exact regular files post-grading for the Release step below.
-      # "[]" = none.
-      RELEASE_ASSETS: ${{ needs.setup.outputs.release-assets }}
-    steps:
-      - name: Check out submission
-        uses: actions/checkout@v7
-        with:
-          ref: ${{ github.sha }}
-          # Full history -- runner.py needs the student's baseline
-          # commit for the full-diff review link.
-          fetch-depth: 0
-          persist-credentials: false
-
       # === Language toolchains (driven by `runtime:` in assignments.json) ===
       # All gated on a hosted runner: `runner.environment` is resolved on the
       # actual runner at step time and is 'self-hosted' | 'github-hosted'. A
@@ -682,7 +596,7 @@ jobs:
       # dependencies), so layering setup-* / apt on top would shadow the
       # runner's environment and break autograders that import preinstalled
       # packages (see issue #369). Keyed on the runner itself — not the
-      # `runs-on` label — so it also covers self-hosted runners registered
+      # switch — so it also covers self-hosted runners registered
       # with --no-default-labels or selected by a runner group.
       #
       # Also gated off no-autograder: when nothing is configured to grade, the
@@ -690,51 +604,54 @@ jobs:
       # it needs only system python3 — so skip every toolchain install and spend
       # no minutes provisioning a toolchain the recording path won't use.
       - name: Set up Python
-        if: needs.setup.outputs.python != '' && needs.setup.outputs.no-autograder != 'true' && runner.environment != 'self-hosted'
+        if: steps.read.outputs.python != '' && steps.read.outputs.no-autograder != 'true' && runner.environment != 'self-hosted'
         uses: actions/setup-python@v7
         with:
-          python-version: ${{ needs.setup.outputs.python }}
+          python-version: ${{ steps.read.outputs.python }}
 
       - name: Set up Node
-        if: needs.setup.outputs.node != '' && needs.setup.outputs.no-autograder != 'true' && runner.environment != 'self-hosted'
+        if: steps.read.outputs.node != '' && steps.read.outputs.no-autograder != 'true' && runner.environment != 'self-hosted'
         uses: actions/setup-node@v7
         with:
-          node-version: ${{ needs.setup.outputs.node }}
+          node-version: ${{ steps.read.outputs.node }}
 
       - name: Set up Java
-        if: needs.setup.outputs.java != '' && needs.setup.outputs.no-autograder != 'true' && runner.environment != 'self-hosted'
+        if: steps.read.outputs.java != '' && steps.read.outputs.no-autograder != 'true' && runner.environment != 'self-hosted'
         uses: actions/setup-java@v5
         with:
           distribution: temurin
-          java-version: ${{ needs.setup.outputs.java }}
+          java-version: ${{ steps.read.outputs.java }}
 
       - name: Set up Go
-        if: needs.setup.outputs.go != '' && needs.setup.outputs.no-autograder != 'true' && runner.environment != 'self-hosted'
+        if: steps.read.outputs.go != '' && steps.read.outputs.no-autograder != 'true' && runner.environment != 'self-hosted'
         uses: actions/setup-go@v7
         with:
-          go-version: ${{ needs.setup.outputs.go }}
+          go-version: ${{ steps.read.outputs.go }}
 
       # No first-party setup-rust; dtolnay/rust-toolchain is the de-facto
       # standard. Pinned to @master with an explicit `toolchain:` input
       # (its @rev-derived default can't read a version from a SHA pin).
       - name: Set up Rust
-        if: needs.setup.outputs.rust != '' && needs.setup.outputs.no-autograder != 'true' && runner.environment != 'self-hosted'
+        if: steps.read.outputs.rust != '' && steps.read.outputs.no-autograder != 'true' && runner.environment != 'self-hosted'
         uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: ${{ needs.setup.outputs.rust }}
+          toolchain: ${{ steps.read.outputs.rust }}
 
+      # The package list was validated against a strict regex by the read step.
       - name: Install apt packages
-        if: needs.setup.outputs.apt != '' && needs.setup.outputs.no-autograder != 'true' && runner.os == 'Linux' && runner.environment != 'self-hosted'
+        if: steps.read.outputs.apt != '' && steps.read.outputs.no-autograder != 'true' && runner.os == 'Linux' && runner.environment != 'self-hosted'
+        env:
+          APT_PACKAGES: ${{ steps.read.outputs.apt }}
         run: |
           set -euo pipefail
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends ${{ needs.setup.outputs.apt }}
+          sudo apt-get install -y --no-install-recommends $APT_PACKAGES
 
       # Hosted runners start with no local grader images (self-hosted VMs have
       # them pre-built). Pull from GHCR and re-tag to the local names the
       # graders run. Best-effort: most exercises don't need the images.
       - name: Pull grader images
-        if: needs.setup.outputs.no-autograder != 'true' && runner.environment != 'self-hosted'
+        if: steps.acceptance.outputs.is-acceptance != 'true' && steps.read.outputs.no-autograder != 'true' && runner.environment != 'self-hosted'
         continue-on-error: true
         run: |
           set -eu
@@ -755,17 +672,36 @@ jobs:
       # `--retry-all-errors` covers DNS / TLS / 5xx / partial response;
       # `--retry-delay 2` uses a fixed 2s gap (it disables curl's
       # exponential backoff), so 3 retries add ~6s plus the 30s
-      # per-attempt ceiling — well under the grade job's 15-minute timeout.
+      # per-attempt ceiling — well under the job's 15-minute timeout.
+      # THIS IS THE STUDENT-CODE STEP: it gets no GH_TOKEN, and everything
+      # above (tag, config reads) has already finished.
       - name: Grade details
         id: autograde
+        if: steps.acceptance.outputs.is-acceptance != 'true'
+        env:
+          PAGES_BASE_URL: ${{ steps.read.outputs.base-url }}
+          CLASSROOM:      ${{ steps.read.outputs.classroom }}
+          ASSIGNMENT:     ${{ steps.read.outputs.assignment }}
+          SUBMISSION_TAG: ${{ steps.tag.outputs.tag }}
+          # Optional capability-URL secret from .classroom50.yaml.
+          # runner.py inserts it into the fetch URLs; empty = plain path.
+          SECRET:         ${{ steps.read.outputs.secret }}
+          # Assignment mode (individual | group) from assignments.json, so
+          # runner.py validates a group autograder's multi-username result.json
+          # instead of rejecting it.
+          MODE:           ${{ steps.read.outputs.mode }}
+          # allowed_files patterns (JSON array) from assignments.json;
+          # runner.py removes disallowed files before grading. "[]" = allow all.
+          ALLOWED_FILES:  ${{ steps.read.outputs.allowed-files }}
+          # release_assets paths (JSON array) from assignments.json; runner.py
+          # stages the exact regular files post-grading for the Release step below.
+          # "[]" = none.
+          RELEASE_ASSETS: ${{ steps.read.outputs.release-assets }}
         run: |
           set -euo pipefail
-          # Re-assert the checkout as safe before git-dependent steps. In
-          # a container the bind-mounted repo is owned by the host runner
-          # user but git runs as a different UID, tripping git's "dubious
-          # ownership" guard. actions/checkout's own entry was written
-          # under a now-restored temporary HOME, so set it again here (under
-          # the runtime HOME) so runner.py can read history. Guard the
+          # Re-assert the checkout as safe before git-dependent steps. actions/checkout's
+          # own entry was written under a now-restored temporary HOME, so set it again
+          # here (under the runtime HOME) so runner.py can read history. Guard the
           # --add so repeated runs on a persistent-HOME (self-hosted)
           # runner don't accumulate duplicate lines in ~/.gitconfig.
           SAFE_DIR="${GITHUB_WORKSPACE:-$PWD}"
@@ -777,12 +713,15 @@ jobs:
           python3 "$RUNNER_SCRIPT"
 
       # === Post commit status ===
+      # Also covers a failed config read (no autograde output): one `error`
+      # status with a reason. Not for the acceptance commit (own status above)
+      # nor a rejected tag push (nothing was submitted).
       - name: Post commit status
-        if: always()
+        if: always() && steps.acceptance.outputs.is-acceptance != 'true' && steps.tag.outcome == 'success'
         env:
           GH_TOKEN: ${{ github.token }}
           STATE:   ${{ steps.autograde.outputs.status || 'error' }}
-          SUMMARY: ${{ steps.autograde.outputs.summary || 'Autograde did not complete' }}
+          SUMMARY: ${{ steps.autograde.outputs.summary || (steps.read.outcome != 'success' && 'Could not read the assignment configuration; see the run log') || 'Autograde did not complete' }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set -euo pipefail
@@ -793,18 +732,17 @@ jobs:
             -f target_url="$RUN_URL"
 
       # === Publish submit-tag release ===
-      # Created with --latest=false; the set-latest job below owns
-      # the latest-pointer flip (serialized to avoid races between
-      # concurrent grade jobs). Idempotent on workflow re-runs.
+      # Created with --latest=false; the next step owns the latest-pointer
+      # flip. Idempotent on workflow re-runs.
       - name: Publish submission release
-        if: success() && steps.autograde.outputs.status != 'error'
+        if: success() && steps.autograde.outcome == 'success' && steps.autograde.outputs.status != 'error'
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ env.SUBMISSION_TAG }}
-          # Distinct name from the job-level RELEASE_ASSETS (a JSON array fed to
-          # runner.py): this is the comma-joined list of accepted basenames the
-          # runner emits post-staging. Different wire shape, different name, so a
-          # future edit can't feed the JSON array into the IFS=',' read below.
+          TAG: ${{ steps.tag.outputs.tag }}
+          # The comma-joined list of accepted basenames the runner emits
+          # post-staging (the job's RELEASE_ASSETS config is a JSON array of
+          # configured paths): a different wire shape, hence a different name,
+          # so a future edit can't feed the JSON array into the IFS=',' read below.
           STAGED_RELEASE_BASENAMES: ${{ steps.autograde.outputs.release-assets }}
           # Absolute dir runner.py actually staged into, so this step reads from
           # exactly where the runner wrote instead of re-deriving it from
@@ -858,91 +796,18 @@ jobs:
             --notes-file release-body.md \
             --latest=false
 
-      # === Ensure the Feedback PR ===
-      # Opt-in per assignment (feedback-pr). One long-lived PR per repo:
-      # base = the frozen `feedback` branch at the baseline commit,
-      # head = the default branch, so the teacher reviews the full
-      # starter→latest diff with inline comments and it auto-updates on
-      # every submission. Runs on always() so a failing submission still
-      # gets a review surface, but only fires once there's a diff
-      # (baseline-sha != head-sha) — GitHub won't open a no-commit PR.
-      # Idempotent: reuse the one PR across submissions; reopen only a
-      # student's *unmerged* close (a teacher merge means grading is
-      # done). PRs opened by GITHUB_TOKEN don't retrigger workflows, so
-      # there's no loop, and this adds no new workflow runs.
-      - name: Ensure Feedback PR
-        id: feedback_pr
-        if: >-
-          always() &&
-          needs.setup.outputs.feedback-pr == 'true' &&
-          steps.autograde.outputs.baseline-sha != '' &&
-          steps.autograde.outputs.head-sha != '' &&
-          steps.autograde.outputs.baseline-sha != steps.autograde.outputs.head-sha
-        env:
-          GH_TOKEN: ${{ github.token }}
-          BASE_SHA: ${{ steps.autograde.outputs.baseline-sha }}
-          MODE: ${{ needs.setup.outputs.mode }}
-        # The control flow lives in ensure_feedback_pr.py (fetched from Pages,
-        # like runner.py) so it's unit-testable with a stubbed gh; this step
-        # is a thin fetch+exec shim. The script freezes the `feedback` base,
-        # maintains the one PR, and posts the classroom50/feedback-pr status.
-        # --retry-all-errors covers DNS/TLS/5xx/partial-response; the script
-        # itself exits 0 for every outcome (state is in the commit status).
-        run: |
-          set -euo pipefail
-          FB_SCRIPT="${RUNNER_TEMP:-/tmp}/classroom50-ensure-feedback-pr.py"
-          curl -fsSL --max-time 30 --retry 3 --retry-delay 2 --retry-all-errors \
-               "${PAGES_BASE_URL}/ensure_feedback_pr.py" -o "$FB_SCRIPT"
-          python3 "$FB_SCRIPT"
-
-      # The script posts the classroom50/feedback-pr status itself for every
-      # outcome it reaches. But if the FETCH above fails (Pages 5xx past
-      # retries), the step aborts before the script runs and posts nothing —
-      # so this fallback posts an `error` status only when the step didn't
-      # succeed, keeping the "agent can always poll feedback-pr" guarantee
-      # (mirrors the autograde status's always() posting).
-      - name: Feedback PR status fallback
-        if: >-
-          always() &&
-          needs.setup.outputs.feedback-pr == 'true' &&
-          steps.autograde.outputs.baseline-sha != '' &&
-          steps.autograde.outputs.head-sha != '' &&
-          steps.autograde.outputs.baseline-sha != steps.autograde.outputs.head-sha &&
-          steps.feedback_pr.outcome != 'success'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-        run: |
-          set -euo pipefail
-          gh api "repos/${GITHUB_REPOSITORY}/statuses/${GITHUB_SHA}" \
-            -f state="error" \
-            -f context="classroom50/feedback-pr" \
-            -f description="Feedback PR step could not run (could not fetch ensure_feedback_pr.py from Pages)" \
-            -f target_url="$RUN_URL" >/dev/null 2>&1 || true
-
-  # === Move the "latest" pointer forward ===
-  # Serialized across the whole repo so concurrent submissions can't
-  # race on the read-modify-write and leave an older release marked
-  # latest. The comparison is commit-time-based (not tag-name-based)
-  # so two pushes within the same UTC second still order correctly,
-  # and a non-submit/* release accidentally marked latest (e.g., a
-  # teacher upload) doesn't permanently block submissions from
-  # reclaiming latest.
-  set-latest:
-    needs: [setup, grade]
-    # Advance latest for any recorded submission — including the no-autograder
-    # vacuous pass (status 'success'), so its release becomes the latest the
-    # dashboard surfaces. Gated only on a clean grade result with a real status.
-    if: needs.grade.result == 'success' && (needs.grade.outputs.status == 'success' || needs.grade.outputs.status == 'failure')
-    runs-on: ubuntu-latest
-    concurrency:
-      group: classroom50-set-latest-${{ github.repository }}
-      cancel-in-progress: false
-    steps:
+      # === Move the "latest" pointer forward ===
+      # The comparison is commit-time-based (not tag-name-based)
+      # so two pushes within the same UTC second still order correctly,
+      # and a non-submit/* release accidentally marked latest (e.g., a
+      # teacher upload) doesn't permanently block submissions from
+      # reclaiming latest. Advances latest for any recorded submission —
+      # including the no-autograder vacuous pass (status 'success').
       - name: Advance latest release pointer
+        if: success() && steps.autograde.outcome == 'success' && (steps.autograde.outputs.status == 'success' || steps.autograde.outputs.status == 'failure')
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ needs.setup.outputs.submission-tag }}
+          TAG: ${{ steps.tag.outputs.tag }}
           SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
@@ -1001,3 +866,68 @@ jobs:
           if [[ "$OUR_TIME" > "$CURRENT_TIME" ]]; then
             gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --latest=true
           fi
+
+      # === Ensure the Feedback PR ===
+      # Opt-in per assignment (feedback-pr). One long-lived PR per repo:
+      # base = the frozen `feedback` branch at the baseline commit,
+      # head = the default branch, so the teacher reviews the full
+      # starter→latest diff with inline comments and it auto-updates on
+      # every submission. Runs on always() so a failing submission still
+      # gets a review surface, but only fires once there's a diff
+      # (baseline-sha != head-sha) — GitHub won't open a no-commit PR.
+      # Idempotent: reuse the one PR across submissions; reopen only a
+      # student's *unmerged* close (a teacher merge means grading is
+      # done). PRs opened by GITHUB_TOKEN don't retrigger workflows, so
+      # there's no loop, and this adds no new workflow runs.
+      # Runs after the student-code step, so the token it carries is
+      # never in that step's environment.
+      - name: Ensure Feedback PR
+        id: feedback_pr
+        if: >-
+          always() &&
+          steps.read.outputs.feedback-pr == 'true' &&
+          steps.autograde.outputs.baseline-sha != '' &&
+          steps.autograde.outputs.head-sha != '' &&
+          steps.autograde.outputs.baseline-sha != steps.autograde.outputs.head-sha
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PAGES_BASE_URL: ${{ steps.read.outputs.base-url }}
+          BASE_SHA: ${{ steps.autograde.outputs.baseline-sha }}
+          MODE: ${{ steps.read.outputs.mode }}
+        # The control flow lives in ensure_feedback_pr.py (fetched from Pages,
+        # like runner.py) so it's unit-testable with a stubbed gh; this step
+        # is a thin fetch+exec shim. The script freezes the `feedback` base,
+        # maintains the one PR, and posts the classroom50/feedback-pr status.
+        # --retry-all-errors covers DNS/TLS/5xx/partial-response; the script
+        # itself exits 0 for every outcome (state is in the commit status).
+        run: |
+          set -euo pipefail
+          FB_SCRIPT="${RUNNER_TEMP:-/tmp}/classroom50-ensure-feedback-pr.py"
+          curl -fsSL --max-time 30 --retry 3 --retry-delay 2 --retry-all-errors \
+               "${PAGES_BASE_URL}/ensure_feedback_pr.py" -o "$FB_SCRIPT"
+          python3 "$FB_SCRIPT"
+
+      # The script posts the classroom50/feedback-pr status itself for every
+      # outcome it reaches. But if the FETCH above fails (Pages 5xx past
+      # retries), the step aborts before the script runs and posts nothing —
+      # so this fallback posts an `error` status only when the step didn't
+      # succeed, keeping the "agent can always poll feedback-pr" guarantee
+      # (mirrors the autograde status's always() posting).
+      - name: Feedback PR status fallback
+        if: >-
+          always() &&
+          steps.read.outputs.feedback-pr == 'true' &&
+          steps.autograde.outputs.baseline-sha != '' &&
+          steps.autograde.outputs.head-sha != '' &&
+          steps.autograde.outputs.baseline-sha != steps.autograde.outputs.head-sha &&
+          steps.feedback_pr.outcome != 'success'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          gh api "repos/${GITHUB_REPOSITORY}/statuses/${GITHUB_SHA}" \
+            -f state="error" \
+            -f context="classroom50/feedback-pr" \
+            -f description="Feedback PR step could not run (could not fetch ensure_feedback_pr.py from Pages)" \
+            -f target_url="$RUN_URL" >/dev/null 2>&1 || true
