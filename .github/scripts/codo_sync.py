@@ -227,6 +227,13 @@ def _decode_body(raw):
     return body if isinstance(body, dict) or body is None else {"error": str(body)[:200]}
 
 
+def is_unbound(status, body):
+    """gradfn's 404 for a student with no GitHub->Codo binding
+    (grader/codo_submit.py: "'<login>' is not bound to a Codo account"). Other 404s,
+    e.g. "no task mapping", are real failures."""
+    return status == 404 and "is not bound to a Codo account" in str((body or {}).get("error"))
+
+
 def submit(api_base, class_id, payload, key):
     url = f"{api_base.rstrip('/')}/api/classes/{class_id}/codo-submit"
     req = urllib.request.Request(
@@ -308,7 +315,7 @@ def sync_classroom(root, org, classroom, api_base, key, token, dry_run=False,
             grant_teacher_access(org, classroom, roster_names, slugs, admin_token)
         except Exception as e:  # noqa: BLE001
             print(f"::warning::{classroom}: teacher-access grant failed: {type(e).__name__}: {e}")
-    ok = fail = gaps = 0
+    ok = fail = gaps = unbound = 0
     # Iterate the roster × assignments. A group assignment's repo lives under the
     # founder only, so a teammate's own repo 404s (skipped) — they're instead credited
     # when we process the founder's repo, via credited_logins (owner + rostered collabs).
@@ -331,6 +338,12 @@ def sync_classroom(root, org, classroom, api_base, key, token, dry_run=False,
                     if status == 200:
                         ok += 1
                         print(f"  ok  {line}")
+                    elif is_unbound(status, body):
+                        # The student hasn't linked GitHub to Codo yet: a teacher chore
+                        # (send the bind link), not an outage. Warn, but keep the run
+                        # green so a red run always means something is broken.
+                        unbound += 1
+                        print(f"::warning::{line}: {body.get('error')} (send the bind link)")
                     else:
                         fail += 1
                         # Say WHY (e.g. "'x' is not bound to a Codo account"); the
@@ -344,6 +357,8 @@ def sync_classroom(root, org, classroom, api_base, key, token, dry_run=False,
                 print(f"::warning::GAP {classroom}/{slug} {user}: repo exists, no submit/* "
                       f"release (accepted but never graded)")
     tail = f", {gaps} ungraded gap(s)" if reconcile else ""
+    if unbound:
+        tail += f", {unbound} not bound (warning)"
     print(f"{classroom}: {ok} submitted, {fail} failed{tail} "
           f"({len(roster_names)} students x {len(slugs)} assignments)")
     return ok, fail

@@ -141,7 +141,8 @@ def test_submit_json_error_body_kept():
         urllib.request.urlopen = saved
 
 
-def test_sync_warning_names_the_backend_error():
+def _sync_with_reply(status, body):
+    """One student, one release, `submit` answers (status, body). -> (ok, fail, stdout)."""
     import contextlib
     import io
     saved = (codo_sync.team_members, codo_sync.repo_results,
@@ -149,16 +150,31 @@ def test_sync_warning_names_the_backend_error():
     codo_sync.team_members = lambda o, c, t: ["opherul"]
     codo_sync.assignment_slugs = lambda r, c: ["smoke"]
     codo_sync.repo_results = lambda o, repo, t: (iter([RESULT]) if repo == "demo-smoke-opherul" else iter([]))
-    codo_sync.submit = lambda *a, **k: (404, {"error": "'opherul' is not bound to a Codo account"})
+    codo_sync.submit = lambda *a, **k: (status, body)
     out = io.StringIO()
     try:
         with contextlib.redirect_stdout(out):
             ok, fail = codo_sync.sync_classroom(".", "NitzanimSecOps", "demo", "https://b", "k", "tok")
-        assert (ok, fail) == (0, 1), (ok, fail)
-        assert "-> 404 None: 'opherul' is not bound to a Codo account" in out.getvalue(), out.getvalue()
     finally:
         (codo_sync.team_members, codo_sync.repo_results,
          codo_sync.assignment_slugs, codo_sync.submit) = saved
+    return ok, fail, out.getvalue()
+
+
+def test_sync_not_bound_is_a_warning_not_a_failure():
+    # An unbound student is a teacher chore, not an outage: warn with the reason and
+    # count it separately, but don't add to `fail` (which turns the run red).
+    ok, fail, out = _sync_with_reply(404, {"error": "'opherul' is not bound to a Codo account"})
+    assert (ok, fail) == (0, 0), (ok, fail)
+    assert "::warning::" in out and "'opherul' is not bound to a Codo account" in out, out
+    assert "1 not bound (warning)" in out, out
+
+
+def test_sync_other_404_still_fails_and_names_error():
+    ok, fail, out = _sync_with_reply(404, {"error": "no task mapping for slug 'smoke' in classroom 'demo'"})
+    assert (ok, fail) == (0, 1), (ok, fail)
+    assert "-> 404 None: no task mapping" in out, out
+    assert "not bound" not in out, out
 
 
 def test_sync_counts_failed_submit_and_continues():
