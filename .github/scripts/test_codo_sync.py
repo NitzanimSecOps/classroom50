@@ -102,6 +102,65 @@ def test_submit_survives_backend_down():
         urllib.request.urlopen = saved
 
 
+def _http_error(code, text):
+    import io
+    import urllib.error
+    return urllib.error.HTTPError("https://b", code, "x", {}, io.BytesIO(text.encode()))
+
+
+def test_submit_non_json_error_body_is_a_failed_row():
+    # Azure's plain-text 503 must come back as (503, {"error": ...}), not raise
+    # JSONDecodeError and abort the classroom (run 46938473348, 2026-12-02).
+    import urllib.request
+    saved = urllib.request.urlopen
+
+    def boom(*a, **k):
+        raise _http_error(503, "The service is unavailable.")
+
+    urllib.request.urlopen = boom
+    try:
+        status, body = codo_sync.submit("https://b", "demo", {"x": 1}, "k")
+        assert status == 503, status
+        assert body == {"error": "The service is unavailable."}, body
+    finally:
+        urllib.request.urlopen = saved
+
+
+def test_submit_json_error_body_kept():
+    import urllib.request
+    saved = urllib.request.urlopen
+
+    def boom(*a, **k):
+        raise _http_error(404, '{"error": "\'liamzis\' is not bound to a Codo account"}')
+
+    urllib.request.urlopen = boom
+    try:
+        status, body = codo_sync.submit("https://b", "demo", {"x": 1}, "k")
+        assert status == 404 and "not bound" in body["error"], (status, body)
+    finally:
+        urllib.request.urlopen = saved
+
+
+def test_sync_warning_names_the_backend_error():
+    import contextlib
+    import io
+    saved = (codo_sync.team_members, codo_sync.repo_results,
+             codo_sync.assignment_slugs, codo_sync.submit)
+    codo_sync.team_members = lambda o, c, t: ["opherul"]
+    codo_sync.assignment_slugs = lambda r, c: ["smoke"]
+    codo_sync.repo_results = lambda o, repo, t: (iter([RESULT]) if repo == "demo-smoke-opherul" else iter([]))
+    codo_sync.submit = lambda *a, **k: (404, {"error": "'opherul' is not bound to a Codo account"})
+    out = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(out):
+            ok, fail = codo_sync.sync_classroom(".", "NitzanimSecOps", "demo", "https://b", "k", "tok")
+        assert (ok, fail) == (0, 1), (ok, fail)
+        assert "-> 404 None: 'opherul' is not bound to a Codo account" in out.getvalue(), out.getvalue()
+    finally:
+        (codo_sync.team_members, codo_sync.repo_results,
+         codo_sync.assignment_slugs, codo_sync.submit) = saved
+
+
 def test_sync_counts_failed_submit_and_continues():
     # A non-200 submit (e.g. backend down -> 0) is counted as failed; the sweep does
     # not crash and returns normally.
