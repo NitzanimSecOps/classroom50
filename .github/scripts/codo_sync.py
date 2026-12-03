@@ -215,6 +215,18 @@ def to_payload(result, login=None):
                        "committed_time": result.get("datetime", "")}}
 
 
+def _decode_body(raw):
+    """Backend reply -> dict. A non-JSON body (Azure's plain-text 503 "The service is
+    unavailable.", an HTML error page) must not raise: it would abort the whole
+    classroom instead of counting one failed row (2026-12-02, run 46938473348)."""
+    text = raw.decode(errors="replace")
+    try:
+        body = json.loads(text or "null")
+    except ValueError:
+        return {"error": text.strip()[:200]}
+    return body if isinstance(body, dict) or body is None else {"error": str(body)[:200]}
+
+
 def submit(api_base, class_id, payload, key):
     url = f"{api_base.rstrip('/')}/api/classes/{class_id}/codo-submit"
     req = urllib.request.Request(
@@ -222,9 +234,9 @@ def submit(api_base, class_id, payload, key):
         headers={"Content-Type": "application/json", "X-Collector-Key": key})
     try:
         with urllib.request.urlopen(req, timeout=30) as r:
-            return getattr(r, "status", 200), json.loads(r.read().decode() or "null")
+            return getattr(r, "status", 200), _decode_body(r.read())
     except urllib.error.HTTPError as e:
-        return e.code, json.loads(e.read().decode() or "null")
+        return e.code, _decode_body(e.read())
     except urllib.error.URLError as e:
         # Backend unreachable (down / restarting / DNS). Report as a failed attempt
         # (status 0) so the roster sweep records it and CONTINUES — a single dead
@@ -314,13 +326,16 @@ def sync_classroom(root, org, classroom, api_base, key, token, dry_run=False,
                         ok += 1
                         continue
                     status, body = submit(api_base, classroom, payload, key)
-                    line = f"{classroom}/{slug} {login} {tag} -> {status} {(body or {}).get('status')}"
+                    body = body or {}
+                    line = f"{classroom}/{slug} {login} {tag} -> {status} {body.get('status')}"
                     if status == 200:
                         ok += 1
                         print(f"  ok  {line}")
                     else:
                         fail += 1
-                        print(f"::warning::{line}")
+                        # Say WHY (e.g. "'x' is not bound to a Codo account"); the
+                        # error replies carry no 'status', so this used to print None.
+                        print(f"::warning::{line}: {body.get('error')}")
             # Reconcile: a repo that exists but produced no submit/* release is an
             # accepted-but-never-graded gap (a push that never triggered/finished the
             # grade job). Invisible otherwise — surface it so a human can regrade.
