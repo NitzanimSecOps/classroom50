@@ -10,6 +10,13 @@ name: Codo Sync
 # blip) and fans a group assignment out to every rostered teammate. It is idempotent —
 # the backend skips already-'ok' submissions and honours per-row backoff — so re-running
 # never double-credits and a permanently-bad row is not hammered.
+#
+# A sweep is FULL (re-reads every release) when dispatched with full=true, on the daily
+# cron, with reconcile=true, or when the previous run of this workflow (any conclusion)
+# is missing, unreadable or older than 66 h. Otherwise it only looks back 72 h. Accepted
+# edge: a run with a `classroom` filter counts as a "previous run" although it swept one
+# class only; the daily full entry covers that. Kill switch for a suspected miss:
+#   gh workflow run codo-sync.yaml -f full=true
 
 on:
   workflow_dispatch:
@@ -23,13 +30,24 @@ on:
         type: boolean
         required: false
         default: false
+      full:
+        description: "full sweep: every release of every repo, not just the last 72 h"
+        type: boolean
+        required: false
+        default: false
   schedule:
     # Every 15 min: the webhook handles the immediate case, so this only needs to
-    # catch stragglers + fan out group teammates. Cheap (idempotent) and self-healing.
+    # catch stragglers + fan out group teammates. A normal run is cheap: it lists the
+    # org's repos once and visits only repos that exist and were pushed in the last
+    # 72 h, posting only submit/* releases published in that window.
     - cron: "*/15 * * * *"
+    # Daily FULL sweep (nothing skipped): heals anything older than the lookback.
+    # Keep this string in sync with DAILY_SWEEP below.
+    - cron: "17 1 * * *"
 
 permissions:
   contents: read
+  actions: read      # previous-run lookup for the full-sweep decision
 
 concurrency:
   # Never let two sweeps overlap — they'd double-walk the roster for no benefit.
@@ -65,4 +83,6 @@ jobs:
           GH_TEACHER_ADMIN_TOKEN: ${{ steps.app-token.outputs.token }}
           CLASSROOM_FILTER: ${{ inputs.classroom }}
           RECONCILE: ${{ inputs.reconcile && '1' || '' }}
-        run: python .github/scripts/codo_sync.py .
+          FULL_SWEEP: ${{ inputs.full && '1' || '' }}
+          DAILY_SWEEP: ${{ github.event.schedule == '17 1 * * *' && '1' || '' }}
+        run: python -u .github/scripts/codo_sync.py .

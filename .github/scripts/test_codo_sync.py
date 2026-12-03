@@ -17,6 +17,13 @@ RESULT = {  # a real classroom50 result.json (the live demo grade)
 }
 
 
+def _repos(*names):
+    return {n.lower(): {"name": n, "pushed_at": "2026-12-01T00:00:00Z"} for n in names}
+
+
+ORG_REPOS = _repos("demo-smoke-opherul", "demo-groupex-founder")
+
+
 def test_to_payload_maps_result():
     p = codo_sync.to_payload(RESULT)
     assert p["github_login"] == "opherul" and p["slug"] == "smoke"
@@ -33,10 +40,10 @@ def test_sync_classroom_walks_team_and_releases():
              codo_sync.assignment_slugs, codo_sync.submit)
     codo_sync.team_members = lambda org, classroom, token: ["opherul"]
     codo_sync.assignment_slugs = lambda root, classroom: ["smoke"]
-    codo_sync.repo_results = lambda org, repo, token: (iter([RESULT]) if repo == "demo-smoke-opherul" else iter([]))
+    codo_sync.repo_results = lambda org, repo, token, *a: (iter([RESULT]) if repo == "demo-smoke-opherul" else iter([]))
     codo_sync.submit = lambda api, cid, payload, key: (calls.append((cid, payload)), (200, {"status": "ok"}))[1]
     try:
-        ok, fail = codo_sync.sync_classroom(".", "NitzanimSecOps", "demo", "https://b", "k", "tok")
+        ok, fail = codo_sync.sync_classroom(".", "NitzanimSecOps", "demo", "https://b", "k", "tok", ORG_REPOS)
         assert ok == 1 and fail == 0 and len(calls) == 1, (ok, fail, calls)
         cid, payload = calls[0]
         assert cid == "demo" and payload["github_login"] == "opherul" and payload["slug"] == "smoke"
@@ -50,11 +57,11 @@ def test_dry_run_skips_submit():
              codo_sync.assignment_slugs, codo_sync.submit)
     codo_sync.team_members = lambda org, classroom, token: ["opherul"]
     codo_sync.assignment_slugs = lambda root, classroom: ["smoke"]
-    codo_sync.repo_results = lambda org, repo, token: iter([RESULT])
+    codo_sync.repo_results = lambda org, repo, token, *a: iter([RESULT])
     hit = []
     codo_sync.submit = lambda *a, **k: hit.append(1)  # must NOT be called
     try:
-        ok, fail = codo_sync.sync_classroom(".", "org", "demo", None, None, "tok", dry_run=True)
+        ok, fail = codo_sync.sync_classroom(".", "org", "demo", None, None, "tok", ORG_REPOS, dry_run=True)
         assert ok == 1 and fail == 0 and hit == []
     finally:
         (codo_sync.team_members, codo_sync.repo_results,
@@ -68,12 +75,12 @@ def test_group_credits_owner_and_rostered_collaborators():
              codo_sync.repo_collaborators, codo_sync.submit)
     codo_sync.team_members = lambda o, c, t: ["founder", "alice", "bob"]          # the roster
     codo_sync.assignment_slugs = lambda r, c: ["groupex"]
-    codo_sync.repo_results = lambda o, repo, t: (iter([group]) if repo == "demo-groupex-founder" else iter([]))
+    codo_sync.repo_results = lambda o, repo, t, *a: (iter([group]) if repo == "demo-groupex-founder" else iter([]))
     codo_sync.repo_collaborators = lambda o, repo, t: ["founder", "alice", "charlie"]  # charlie: not rostered
     submitted = []
     codo_sync.submit = lambda api, cid, p, key: (submitted.append(p["github_login"]), (200, {"status": "ok"}))[1]
     try:
-        ok, fail = codo_sync.sync_classroom(".", "NitzanimSecOps", "demo", "https://b", "k", "tok")
+        ok, fail = codo_sync.sync_classroom(".", "NitzanimSecOps", "demo", "https://b", "k", "tok", ORG_REPOS)
         # founder (owner) + alice (rostered collaborator); NOT charlie (not rostered),
         # NOT bob (rostered but not a collaborator on this repo).
         assert ok == 2 and fail == 0, (ok, fail, submitted)
@@ -149,12 +156,12 @@ def _sync_with_reply(status, body):
              codo_sync.assignment_slugs, codo_sync.submit)
     codo_sync.team_members = lambda o, c, t: ["opherul"]
     codo_sync.assignment_slugs = lambda r, c: ["smoke"]
-    codo_sync.repo_results = lambda o, repo, t: (iter([RESULT]) if repo == "demo-smoke-opherul" else iter([]))
+    codo_sync.repo_results = lambda o, repo, t, *a: (iter([RESULT]) if repo == "demo-smoke-opherul" else iter([]))
     codo_sync.submit = lambda *a, **k: (status, body)
     out = io.StringIO()
     try:
         with contextlib.redirect_stdout(out):
-            ok, fail = codo_sync.sync_classroom(".", "NitzanimSecOps", "demo", "https://b", "k", "tok")
+            ok, fail = codo_sync.sync_classroom(".", "NitzanimSecOps", "demo", "https://b", "k", "tok", ORG_REPOS)
     finally:
         (codo_sync.team_members, codo_sync.repo_results,
          codo_sync.assignment_slugs, codo_sync.submit) = saved
@@ -184,10 +191,10 @@ def test_sync_counts_failed_submit_and_continues():
              codo_sync.assignment_slugs, codo_sync.submit)
     codo_sync.team_members = lambda o, c, t: ["opherul"]
     codo_sync.assignment_slugs = lambda r, c: ["smoke"]
-    codo_sync.repo_results = lambda o, repo, t: (iter([RESULT]) if repo == "demo-smoke-opherul" else iter([]))
+    codo_sync.repo_results = lambda o, repo, t, *a: (iter([RESULT]) if repo == "demo-smoke-opherul" else iter([]))
     codo_sync.submit = lambda *a, **k: (0, {"error": "backend unreachable: refused"})
     try:
-        ok, fail = codo_sync.sync_classroom(".", "NitzanimSecOps", "demo", "https://b", "k", "tok")
+        ok, fail = codo_sync.sync_classroom(".", "NitzanimSecOps", "demo", "https://b", "k", "tok", ORG_REPOS)
         assert ok == 0 and fail == 1, (ok, fail)
     finally:
         (codo_sync.team_members, codo_sync.repo_results,
@@ -195,42 +202,131 @@ def test_sync_counts_failed_submit_and_continues():
 
 
 def test_reconcile_flags_accepted_but_ungraded():
-    # A repo that exists but has no submit/* release is an invisible gap: reconcile
-    # must probe repo_exists and flag it, without submitting anything.
+    # A repo in the org listing with no submit/* release is an invisible gap: reconcile
+    # flags it from the listing alone (no per-repo existence call), submitting nothing.
+    import contextlib
+    import io
     saved = (codo_sync.team_members, codo_sync.repo_results,
-             codo_sync.assignment_slugs, codo_sync.repo_exists, codo_sync.submit)
-    codo_sync.team_members = lambda o, c, t: ["opherul"]
+             codo_sync.assignment_slugs, codo_sync.submit)
+    codo_sync.team_members = lambda o, c, t: ["opherul", "ghost"]
     codo_sync.assignment_slugs = lambda r, c: ["smoke"]
-    codo_sync.repo_results = lambda o, repo, t: iter([])       # never graded
-    probed = []
-    codo_sync.repo_exists = lambda o, repo, t: (probed.append(repo), True)[1]
+    codo_sync.repo_results = lambda o, repo, t, *a: iter([])       # never graded
     hit = []
     codo_sync.submit = lambda *a, **k: hit.append(1)          # must NOT be called
+    out = io.StringIO()
     try:
-        ok, fail = codo_sync.sync_classroom(".", "NitzanimSecOps", "demo", "https://b",
-                                            "k", "tok", reconcile=True)
+        with contextlib.redirect_stdout(out):
+            ok, fail = codo_sync.sync_classroom(".", "NitzanimSecOps", "demo", "https://b",
+                                                "k", "tok", ORG_REPOS, reconcile=True)
         assert ok == 0 and fail == 0 and hit == []
-        assert probed == ["demo-smoke-opherul"], probed
+        # `ghost` has no repo in the listing: not a gap (never accepted)
+        assert out.getvalue().count("GAP demo/smoke") == 1 and "GAP demo/smoke opherul" in out.getvalue()
     finally:
         (codo_sync.team_members, codo_sync.repo_results,
-         codo_sync.assignment_slugs, codo_sync.repo_exists, codo_sync.submit) = saved
+         codo_sync.assignment_slugs, codo_sync.submit) = saved
 
 
-def test_reconcile_off_does_not_probe():
-    # Without reconcile, the hot path must never call repo_exists (no extra API cost).
-    saved = (codo_sync.team_members, codo_sync.repo_results,
-             codo_sync.assignment_slugs, codo_sync.repo_exists)
+def test_only_listed_repos_are_visited():
+    # A roster x slug name that isn't in the org listing must never be requested.
+    saved = (codo_sync.team_members, codo_sync.repo_results, codo_sync.assignment_slugs)
+    codo_sync.team_members = lambda o, c, t: ["opherul", "ghost"]
+    codo_sync.assignment_slugs = lambda r, c: ["smoke", "retired"]
+    seen = []
+    codo_sync.repo_results = lambda o, repo, t, *a: (seen.append(repo), iter([]))[1]
+    try:
+        codo_sync.sync_classroom(".", "org", "demo", "https://b", "k", "tok",
+                                 _repos("Demo-Smoke-OpherUL", "demo-retired-x"))
+        assert seen == ["Demo-Smoke-OpherUL"], seen     # case-insensitive, exact names only
+    finally:
+        codo_sync.team_members, codo_sync.repo_results, codo_sync.assignment_slugs = saved
+
+
+def test_lookback_skips_inactive_repos():
+    from datetime import datetime, timedelta, timezone
+    now = datetime.now(timezone.utc)
+    old = (now - timedelta(hours=100)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    repos = {"demo-smoke-opherul": {"name": "demo-smoke-opherul", "pushed_at": old}}
+    saved = (codo_sync.team_members, codo_sync.repo_results, codo_sync.assignment_slugs)
     codo_sync.team_members = lambda o, c, t: ["opherul"]
     codo_sync.assignment_slugs = lambda r, c: ["smoke"]
-    codo_sync.repo_results = lambda o, repo, t: iter([])
-    probed = []
-    codo_sync.repo_exists = lambda o, repo, t: (probed.append(repo), True)[1]
+    seen = []
+    codo_sync.repo_results = lambda o, repo, t, *a: (seen.append(repo), iter([]))[1]
     try:
-        codo_sync.sync_classroom(".", "org", "demo", "https://b", "k", "tok")
-        assert probed == [], probed
+        cutoff = now - timedelta(hours=72)
+        codo_sync.sync_classroom(".", "org", "demo", "https://b", "k", "tok", repos, cutoff)
+        assert seen == [], seen
+        codo_sync.sync_classroom(".", "org", "demo", "https://b", "k", "tok", repos, None)
+        assert seen == ["demo-smoke-opherul"], seen     # full sweep: nothing skipped
     finally:
-        (codo_sync.team_members, codo_sync.repo_results,
-         codo_sync.assignment_slugs, codo_sync.repo_exists) = saved
+        codo_sync.team_members, codo_sync.repo_results, codo_sync.assignment_slugs = saved
+
+
+def test_repo_results_skips_old_published_releases():
+    # The age filter uses published_at (never created_at); old ones are counted, not read.
+    from datetime import datetime, timedelta, timezone
+    now = datetime.now(timezone.utc)
+
+    def iso(h):
+        return (now - timedelta(hours=h)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    rels = [
+        {"tag_name": "submit/new", "created_at": iso(500), "published_at": iso(1),
+         "assets": [{"name": "result.json", "id": 1}]},
+        {"tag_name": "submit/old", "created_at": iso(1), "published_at": iso(100),
+         "assets": [{"name": "result.json", "id": 2}]},
+        {"tag_name": "submit/nodate", "published_at": None,
+         "assets": [{"name": "result.json", "id": 3}]},
+        {"tag_name": "submit-final", "published_at": iso(1),
+         "assets": [{"name": "result.json", "id": 4}]},
+    ]
+    saved = (codo_sync._gh_paged, codo_sync._gh)
+    fetched = []
+    codo_sync._gh_paged = lambda path, token: rels
+    codo_sync._gh = lambda path, token, accept="": (fetched.append(path.rsplit("/", 1)[1]), b"{}")[1]
+    stats = {}
+    try:
+        got = list(codo_sync.repo_results("org", "r", "tok", now - timedelta(hours=72), stats))
+        assert len(got) == 2 and fetched == ["1", "3"], (got, fetched)
+        assert stats["old_skipped"] == 1 and stats["saw_release"], stats
+        fetched.clear()
+        list(codo_sync.repo_results("org", "r", "tok", None, {}))
+        assert fetched == ["1", "2", "3"], fetched
+    finally:
+        codo_sync._gh_paged, codo_sync._gh = saved
+
+
+def _runs(*specs):
+    from datetime import datetime, timedelta, timezone
+    now = datetime.now(timezone.utc)
+    return now, [{"id": i, "path": path, "status": "completed", "conclusion": "failure",
+                  "run_started_at": (now - timedelta(hours=h)).strftime("%Y-%m-%dT%H:%M:%SZ")}
+                 for i, path, h in specs]
+
+
+def test_decide_mode():
+    import urllib.error
+    P, OTHER = codo_sync.WORKFLOW_PATH, ".github/workflows/publish-pages.yaml"
+    saved = codo_sync._gh_paged_runs
+    try:
+        # explicit triggers win without any lookup
+        codo_sync._gh_paged_runs = lambda *a: (_ for _ in ()).throw(AssertionError("no lookup"))
+        now, _ = _runs()
+        assert codo_sync.decide_mode("t", "o/r", "9", now, requested=True) == (True, "requested")
+        assert codo_sync.decide_mode("t", "o/r", "9", now, daily=True) == (True, "schedule")
+        assert codo_sync.decide_mode("t", "o/r", "9", now, reconcile=True) == (True, "reconcile")
+        # previous run: any conclusion counts; this run and other workflows don't
+        now, runs = _runs((1, P, 60), (9, P, 0), (3, OTHER, 1))
+        codo_sync._gh_paged_runs = lambda *a: runs
+        assert codo_sync.decide_mode("t", "o/r", "9", now) == (False, "recent")
+        now, runs = _runs((1, P, 70))
+        codo_sync._gh_paged_runs = lambda *a: runs
+        assert codo_sync.decide_mode("t", "o/r", "9", now) == (True, "stale")
+        now, runs = _runs((9, P, 0), (3, OTHER, 1))
+        codo_sync._gh_paged_runs = lambda *a: runs
+        assert codo_sync.decide_mode("t", "o/r", "9", now) == (True, "no-previous-run")
+        codo_sync._gh_paged_runs = lambda *a: (_ for _ in ()).throw(_http_error(403, "{}"))
+        assert codo_sync.decide_mode("t", "o/r", "9", now) == (True, "lookup-failed")
+    finally:
+        codo_sync._gh_paged_runs = saved
 
 
 def test_teacher_grant_todo():
@@ -253,8 +349,6 @@ def test_grant_teacher_access_grants_only_diff():
     def fake_paged(path, token):
         if path.endswith("/repos") and "/teams/" in path:
             return [{"name": "demo-1-1-0-7-hive-alice"}]           # already granted
-        if path.startswith("/orgs/org/repos"):
-            return [{"name": "demo-1-1-0-7-hive-alice"}, {"name": "demo-2-2-1-1-sos-bob"}]
         return []
 
     class _R:
@@ -264,8 +358,9 @@ def test_grant_teacher_access_grants_only_diff():
     codo_sync._gh_paged = fake_paged
     codo_sync._urlopen_retry = lambda req, timeout=0: (puts.append(req.full_url), _R())[1]
     try:
-        n = codo_sync.grant_teacher_access("org", "demo", ["alice", "bob"],
-                                           ["1-1-0-7-hive", "2-2-1-1-sos"], "admintok")
+        n = codo_sync.grant_teacher_access(
+            "org", "demo", ["alice", "bob"], ["1-1-0-7-hive", "2-2-1-1-sos"],
+            {"demo-1-1-0-7-hive-alice", "demo-2-2-1-1-sos-bob"}, "admintok")
         assert n == 1, n
         assert len(puts) == 1 and puts[0].endswith(
             "/orgs/org/teams/classroom50-demo-teacher/repos/org/demo-2-2-1-1-sos-bob"), puts

@@ -16,6 +16,17 @@ Env (set by codo-sync.yaml):
                           (reuse CLASSROOM50_SERVICE_TOKEN)
   CLASSROOM_FILTER        optional single-classroom limit
   DRY_RUN=1               walk + print payloads, skip the POST
+  FULL_SWEEP=1            full sweep requested (workflow_dispatch full=true)
+  DAILY_SWEEP=1           the daily cron fired (a full sweep)
+  RECONCILE=1             gap report; implies a full sweep
+  GITHUB_REPOSITORY, GITHUB_RUN_ID   (set by Actions) find the previous run of this workflow
+
+Cost model: the org's repos are listed ONCE per run. Only repos that exist (exact
+`<classroom>-<slug>-<login>` names) are visited, and by default only those pushed in the
+last LOOKBACK_H hours; only `submit/*` releases published in that window are downloaded
+and POSTed. A FULL sweep skips nothing. A sweep is full when requested, on the daily cron,
+on RECONCILE, or when the previous run of this workflow is missing, unreadable or older
+than STALE_H (so a long outage can't leave a gap bigger than the lookback).
 """
 import json
 import os
@@ -23,6 +34,7 @@ import pathlib
 import re
 import sys
 import time
+from datetime import datetime, timedelta, timezone
 import urllib.error
 import urllib.request
 
@@ -34,12 +46,21 @@ _SHA_RE = re.compile(r"/commit/([0-9a-fA-F]{7,40})")
 # mid-roster — retry with backoff, then let the error surface so the NEXT sweep re-reads.
 _RETRY_CODES = {429, 500, 502, 503, 504}
 
+LOOKBACK_H = 72          # lookback window for repo pushes and release publication
+STALE_H = 66             # previous run older than this -> full (leaves 6 h of overlap)
+WORKFLOW_FILE = "codo-sync.yaml"
+WORKFLOW_PATH = f".github/workflows/{WORKFLOW_FILE}"
+_gh_calls = 0            # every HTTP request sent to GH_API (each page, each retry attempt)
+
 
 def _urlopen_retry(req, timeout=30, tries=4, base=1.5):
     """urlopen with exponential backoff on transient failures (429/5xx + URLError).
     Non-transient HTTPError (404/403/…) raises immediately so callers keep their
     existing handling; the last attempt re-raises whatever failed."""
+    global _gh_calls
     for i in range(tries):
+        if req.full_url.startswith(GH_API):
+            _gh_calls += 1
         try:
             return urllib.request.urlopen(req, timeout=timeout)
         except urllib.error.HTTPError as e:
@@ -126,23 +147,23 @@ def credited_logins(org, repo, result, roster, token):
     return out
 
 
-def repo_exists(org, repo, token):
-    """True if the student repo exists (i.e. the student accepted). Used by the
-    reconciler to tell 'never accepted' (no repo) from 'accepted but never graded'
-    (repo exists, no submit/* release) — the latter is an invisible gap worth flagging."""
-    req = urllib.request.Request(f"{GH_API}/repos/{org}/{repo}", headers=_headers(token))
+def _ts(value):
+    """ISO-8601 GitHub timestamp -> aware datetime, or None if absent/unparseable."""
+    if not value:
+        return None
     try:
-        with _urlopen_retry(req, timeout=30):
-            return True
-    except urllib.error.HTTPError as e:
-        if e.code == 404:
-            return False
-        raise
+        return datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except ValueError:
+        return None
 
 
-def repo_results(org, repo, token):
+def repo_results(org, repo, token, cutoff=None, stats=None):
     """Yield each result.json (dict) from `repo`'s submit/* releases. A 404 means
-    the student never accepted/submitted — not an error."""
+    the student never accepted/submitted — not an error. With a `cutoff`, only releases
+    PUBLISHED at/after it are downloaded (`created_at` is the commit time and can be days
+    older than the tag); each skipped one adds 1 to stats["old_skipped"]. A null
+    `published_at` counts as recent. `stats` also gets "saw_release" for the reconciler."""
+    stats = stats if stats is not None else {}
     try:
         releases = _gh_paged(f"/repos/{org}/{repo}/releases", token)
     except urllib.error.HTTPError as e:
@@ -151,6 +172,11 @@ def repo_results(org, repo, token):
         raise
     for rel in releases:
         if not str(rel.get("tag_name", "")).startswith("submit/"):
+            continue
+        stats["saw_release"] = True
+        published = _ts(rel.get("published_at"))
+        if cutoff is not None and published is not None and published < cutoff:
+            stats["old_skipped"] = stats.get("old_skipped", 0) + 1
             continue
         for asset in rel.get("assets", []):
             if asset.get("name") == "result.json":
@@ -269,13 +295,14 @@ def teacher_grant_todo(classroom, roster_names, slugs, org_repos, already):
     return sorted((expected & have) - granted)
 
 
-def grant_teacher_access(org, classroom, roster_names, slugs, admin_token):
+def grant_teacher_access(org, classroom, roster_names, slugs, org_repos, admin_token):
     """Silently grant the `classroom50-<classroom>-teacher` team READ (pull) on each
     existing student repo, so teachers automatically SEE student work — no per-repo
     invite and no review-request spam (team grants are silent; we add no CODEOWNERS).
     `gh student accept` shares the repo with the student only, so this sweep step is what
     keeps teacher access current as students accept. Idempotent and cheap in steady state:
-    lists the org's repos + the team's repos once, then grants only the diff.
+    reads the team's repos, intersects with the org's repos (`org_repos`, listed once per
+    run by the caller), then grants only the diff.
 
     Needs an admin-scoped token (Administration: write / org owner) — kept OFF the hostile
     runner; this runs in the trusted sweep. Absent -> caller skips."""
@@ -287,7 +314,6 @@ def grant_teacher_access(org, classroom, roster_names, slugs, admin_token):
             print(f"::warning::no teacher team {team}; skipping teacher grants")
             return 0
         raise
-    org_repos = {r["name"] for r in _gh_paged(f"/orgs/{org}/repos?type=all", admin_token)}
     granted = 0
     for repo in teacher_grant_todo(classroom, roster_names, slugs, org_repos, already):
         req = urllib.request.Request(
@@ -304,27 +330,42 @@ def grant_teacher_access(org, classroom, roster_names, slugs, admin_token):
     return granted
 
 
-def sync_classroom(root, org, classroom, api_base, key, token, dry_run=False,
-                   reconcile=False, admin_token=None):
+def sync_classroom(root, org, classroom, api_base, key, token, org_repos, cutoff=None,
+                   dry_run=False, reconcile=False, admin_token=None):
+    """`org_repos`: {lowercase repo name: repo dict} from the once-per-run org listing.
+    `cutoff`: lookback start (None = full sweep, nothing skipped)."""
+    t0 = time.monotonic()
+    mode = "full" if cutoff is None else f"lookback={LOOKBACK_H}h"
     roster_names = team_members(org, classroom, token)   # the secret team = the roster
     roster = {m.lower() for m in roster_names}
     slugs = assignment_slugs(root, classroom)
     # Keep teachers' read access current (best-effort — never let it block grade sync).
     if admin_token and not dry_run:
         try:
-            grant_teacher_access(org, classroom, roster_names, slugs, admin_token)
+            grant_teacher_access(org, classroom, roster_names, slugs, org_repos, admin_token)
         except Exception as e:  # noqa: BLE001
             print(f"::warning::{classroom}: teacher-access grant failed: {type(e).__name__}: {e}")
-    ok = fail = gaps = unbound = 0
-    # Iterate the roster × assignments. A group assignment's repo lives under the
-    # founder only, so a teammate's own repo 404s (skipped) — they're instead credited
-    # when we process the founder's repo, via credited_logins (owner + rostered collabs).
+    ok = fail = gaps = unbound = visited = posts = 0
+    stats = {}
+    # Iterate the roster × assignments, but only touch repos in the org listing (exact,
+    # case-insensitive names: `gh student accept` lowercases, the team API does not). A
+    # group assignment's repo lives under the founder only; a teammate's own name isn't
+    # in the listing — they're credited when we process the founder's repo, via
+    # credited_logins (owner + rostered collabs).
     for user in roster_names:
         for slug in slugs:
             repo = f"{classroom}-{slug}-{user}"
-            saw_result = False
-            for result in repo_results(org, repo, token):
-                saw_result = True
+            info = org_repos.get(repo.lower())
+            if info is None:
+                continue
+            repo = info.get("name") or repo
+            if cutoff is not None:
+                pushed = _ts(info.get("pushed_at"))
+                if pushed is not None and pushed < cutoff:
+                    continue
+            visited += 1
+            stats["saw_release"] = False
+            for result in repo_results(org, repo, token, cutoff, stats):
                 for login in credited_logins(org, repo, result, roster, token):
                     payload = to_payload(result, login=login)
                     tag = payload["release_tag"]
@@ -333,6 +374,7 @@ def sync_classroom(root, org, classroom, api_base, key, token, dry_run=False,
                         ok += 1
                         continue
                     status, body = submit(api_base, classroom, payload, key)
+                    posts += 1
                     body = body or {}
                     line = f"{classroom}/{slug} {login} {tag} -> {status} {body.get('status')}"
                     if status == 200:
@@ -349,10 +391,10 @@ def sync_classroom(root, org, classroom, api_base, key, token, dry_run=False,
                         # Say WHY (e.g. "'x' is not bound to a Codo account"); the
                         # error replies carry no 'status', so this used to print None.
                         print(f"::warning::{line}: {body.get('error')}")
-            # Reconcile: a repo that exists but produced no submit/* release is an
-            # accepted-but-never-graded gap (a push that never triggered/finished the
-            # grade job). Invisible otherwise — surface it so a human can regrade.
-            if reconcile and not saw_result and repo_exists(org, repo, token):
+            # Reconcile (always a full sweep): a repo that exists but has no submit/*
+            # release is an accepted-but-never-graded gap (a push that never
+            # triggered/finished the grade job). Invisible otherwise — surface it.
+            if reconcile and not stats["saw_release"]:
                 gaps += 1
                 print(f"::warning::GAP {classroom}/{slug} {user}: repo exists, no submit/* "
                       f"release (accepted but never graded)")
@@ -360,8 +402,50 @@ def sync_classroom(root, org, classroom, api_base, key, token, dry_run=False,
     if unbound:
         tail += f", {unbound} not bound (warning)"
     print(f"{classroom}: {ok} submitted, {fail} failed{tail} "
-          f"({len(roster_names)} students x {len(slugs)} assignments)")
+          f"({len(roster_names)} students x {len(slugs)} assignments) "
+          f"mode={mode} visited={visited} old_skipped={stats.get('old_skipped', 0)} "
+          f"posts={posts} elapsed={time.monotonic() - t0:.1f}s", flush=True)
     return ok, fail
+
+
+def decide_mode(token, repo, run_id, now, requested=False, daily=False, reconcile=False):
+    """-> (full, reason). First match wins: requested, schedule (the daily cron),
+    reconcile, no-previous-run, lookup-failed, stale; else lookback ("recent").
+    "Previous run" = the newest COMPLETED run of this workflow other than this one,
+    whatever its conclusion (nearly every run ends `failure` on failed rows)."""
+    if requested:
+        return True, "requested"
+    if daily:
+        return True, "schedule"
+    if reconcile:
+        return True, "reconcile"
+    try:
+        runs = _gh_paged_runs(f"/repos/{repo}/actions/workflows/{WORKFLOW_FILE}/runs"
+                              f"?status=completed", token)
+    except (urllib.error.HTTPError, urllib.error.URLError, ValueError) as e:
+        print(f"::warning::couldn't look up the previous {WORKFLOW_FILE} run "
+              f"({type(e).__name__}: {e}); doing a full sweep")
+        return True, "lookup-failed"
+    prev = [r for r in runs
+            if r.get("path") == WORKFLOW_PATH and str(r.get("id")) != str(run_id)
+            and r.get("status", "completed") == "completed"]
+    started = [t for t in (_ts(r.get("run_started_at") or r.get("created_at")) for r in prev) if t]
+    if not started:
+        return True, "no-previous-run"
+    if now - max(started) > timedelta(hours=STALE_H):
+        return True, "stale"
+    return False, "recent"
+
+
+def _gh_paged_runs(path, token):
+    """One page (newest 100) of workflow runs: the previous run is always among them."""
+    sep = "&" if "?" in path else "?"
+    return json.loads(_gh(path + f"{sep}per_page=100", token).decode()).get("workflow_runs") or []
+
+
+def org_repo_map(org, token):
+    """{lowercase name: repo} for every repo in the org, listed once per run (all pages)."""
+    return {r["name"].lower(): r for r in _gh_paged(f"/orgs/{org}/repos?type=all", token)}
 
 
 def main(argv=None):
@@ -382,6 +466,22 @@ def main(argv=None):
         print(f"::error::missing required env: {', '.join(need)}")
         return 1
     root = pathlib.Path(argv[0]) if argv else pathlib.Path.cwd()
+    now = datetime.now(timezone.utc)
+    full, reason = decide_mode(token, os.environ.get("GITHUB_REPOSITORY", ""),
+                               os.environ.get("GITHUB_RUN_ID", ""), now,
+                               requested=os.environ.get("FULL_SWEEP") == "1",
+                               daily=os.environ.get("DAILY_SWEEP") == "1", reconcile=reconcile)
+    cutoff = None if full else now - timedelta(hours=LOOKBACK_H)
+    print(f"codo-sync: mode={'full' if full else f'lookback={LOOKBACK_H}h'} reason={reason}",
+          flush=True)
+    try:
+        org_repos = org_repo_map(org, token)
+    except (urllib.error.HTTPError, urllib.error.URLError) as e:
+        print(f"::error::org repo list failed: {type(e).__name__}: {e}")
+        return 1
+    if not org_repos:
+        print("::error::org repo list is empty; refusing to sweep (would look like nobody accepted)")
+        return 1
     only = (os.environ.get("CLASSROOM_FILTER") or "").strip()
     classrooms = [only] if only else sorted(p.parent.name for p in root.glob("*/assignments.json"))
     total_ok = total_fail = 0
@@ -390,7 +490,7 @@ def main(argv=None):
         # Isolate classrooms: a hard failure in one (e.g. a team read that 5xxs past
         # all retries) is reported and skipped, never allowed to abort the rest.
         try:
-            ok, fail = sync_classroom(root, org, c, api_base, key, token,
+            ok, fail = sync_classroom(root, org, c, api_base, key, token, org_repos, cutoff,
                                       dry_run=dry, reconcile=reconcile, admin_token=admin_token)
         except Exception as e:  # noqa: BLE001
             hard_fail += 1
@@ -399,8 +499,8 @@ def main(argv=None):
         total_ok += ok
         total_fail += fail
     print(f"\ncodo-sync: {total_ok} submitted, {total_fail} failed "
-          f"across {len(classrooms)} classroom(s)"
-          + (f"; {hard_fail} classroom(s) aborted" if hard_fail else ""))
+          f"across {len(classrooms)} classroom(s) github_calls={_gh_calls}"
+          + (f"; {hard_fail} classroom(s) aborted" if hard_fail else ""), flush=True)
     # On a hard failure, attribute it: was GitHub degraded, or is it us? (2026-08-17
     # lesson — a partial GitHub incident was misread as our egress problem for ~90 min.)
     if hard_fail:
